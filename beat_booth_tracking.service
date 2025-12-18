@@ -1,0 +1,14 @@
+[Unit]
+Description=b;eat booth number tracking app 
+
+[Service]
+Type=simple
+ExecStart=/home/sdt/Workspace/dykim/beat/greetings_module/booth_tracking/booth_tracking/bin/python3 msg_tracking.py
+StandardError=file:/var/log/booth_tracking.log
+Restart=on-failure
+RestartSec=5
+WorkingDirectory=/home/sdt/Workspace/dykim/beat/greetings_module/booth_tracking
+ExecStop=/bin/kill $MAINPID
+
+[Install]
+WantedBy=multi-user.target
