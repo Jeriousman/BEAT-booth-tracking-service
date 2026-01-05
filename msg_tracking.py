@@ -3,17 +3,19 @@ import json
 import os
 import sys
 import time
-from typing import Set, Dict, Tuple
+import threading
+from typing import Dict
 import paho.mqtt.client as mqtt
 import logging
-import logging.handlers   
+import logging.handlers
+
 ###############################################
 #               Logger Setting                #
 ###############################################
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
-os.makedirs('logs',exist_ok=True)
+os.makedirs('logs', exist_ok=True)
 log_fileHandler = logging.handlers.RotatingFileHandler(
     filename='logs/booth_tracking.log',
     maxBytes=1024000,
@@ -23,134 +25,206 @@ log_fileHandler = logging.handlers.RotatingFileHandler(
 log_fileHandler.setFormatter(formatter)
 logger.addHandler(log_fileHandler)
 
+# 5개 브로커 호스트 설정
+BROKER_HOSTS = [
+    "mqtt.beatcorp.io", 
+    "mqtt1.beatcorp.io", 
+    "mqtt2.beatcorp.io", 
+    "mqtt3.beatcorp.io", 
+    "mqtt4.beatcorp.io", 
+    "mqtt5.beatcorp.io"
+    ]
 
-BROKER_HOST = os.getenv("MQTT_HOST", "mqtt4.beatcorp.io")
+
 BROKER_PORT = int(os.getenv("MQTT_PORT", "1883"))
 TOPIC = os.getenv("MQTT_TOPIC", "beat/booth/+/hello")
 
-OUT_PATH = os.getenv("BOOTH_OUT", "booths.txt")
+# 파일 쓰기 디바운스(초)
+FLUSH_EVERY_SEC = float(os.getenv("FLUSH_EVERY_SEC", "0.1"))
 
-# 파일 쓰기 디바운스(초): 메시지가 폭주해도 너무 자주 디스크 쓰지 않게
-FLUSH_EVERY_SEC = float(os.getenv("FLUSH_EVERY_SEC", "0.3"))
 
-# booth_id -> (timestamp_str, last_update_monotonic)
-last_seen: Dict[str, str] = {}
-dirty = False
-last_flush_mono = 0.0
-
-def load_existing(path: str) -> Dict[str, str]:
-    data: Dict[str, str] = {}
-    if not os.path.exists(path):
+class BrokerSubscriber:
+    """각 브로커별로 독립적인 구독을 관리하는 클래스"""
+    
+    def __init__(self, broker_host: str, broker_port: int, topic: str):
+        self.broker_host = broker_host
+        self.broker_port = broker_port
+        self.topic = topic
+        
+        # 호스트명에서 파일명 생성 (도메인이나 IP 주소 처리)
+        host_name = broker_host.split('.')[0]
+        self.out_path = f"booth_ids/booth_{host_name}.txt"
+        
+        # booth_id -> timestamp_str
+        self.last_seen: Dict[str, str] = {}
+        self.dirty = False
+        self.last_flush_mono = 0.0
+        self.lock = threading.Lock()  # 스레드 안전성을 위한 lock
+        
+        # MQTT 클라이언트
+        self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+        self.client.on_connect = self._on_connect
+        self.client.on_message = self._on_message
+        
+        # 기존 데이터 로드
+        self.last_seen = self._load_existing()
+        
+        self.running = False
+        self.thread = None
+        
+    def _load_existing(self) -> Dict[str, str]:
+        """기존 파일에서 데이터 로드"""
+        data: Dict[str, str] = {}
+        if not os.path.exists(self.out_path):
+            return data
+        try:
+            with open(self.out_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    parts = line.split("\t", 1)
+                    if len(parts) == 2:
+                        booth_id, ts = parts[0].strip(), parts[1].strip()
+                        if booth_id and ts:
+                            data[booth_id] = ts
+        except Exception as e:
+            logger.error(f"[{self.broker_host}] Error loading existing file: {e}")
         return data
-    with open(path, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            # booth_id \t timestamp
-            parts = line.split("\t", 1)
-            if len(parts) == 2:
-                booth_id, ts = parts[0].strip(), parts[1].strip()
-                if booth_id and ts:
-                    data[booth_id] = ts
-    return data
-
-def atomic_write_txt(path: str, mapping: Dict[str, str]) -> None:
-    # 임시 파일에 쓰고 os.replace로 원자적 교체
-    tmp_path = path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        # 보기 좋게 booth_id 정렬(원치 않으면 sorted 제거)
-        for booth_id in sorted(mapping.keys()):
-            f.write(f"{booth_id}\t{mapping[booth_id]}\n")
-        f.flush() # Python 유저 공간 버퍼 → OS 커널 버퍼로 강제 밀어냄.
-        os.fsync(f.fileno()) # OS 커널 버퍼 → 디스크에 실제 기록 완료될 때까지 대기.파일 내용이 디스크에 있음이 보장됨
-    os.replace(tmp_path, path)
-
-def extract_timestamp(data: dict) -> str:
-    # 메시지에 timestamp가 없거나 형식이 이상하면 수신 시각으로 대체
-    ts = data.get("timestamp")
-    if isinstance(ts, str) and ts.strip():
-        return ts.strip()
-    # fallback: 로컬 시간 문자열
-    # (원하면 UTC로 바꿔줄 수도 있음)
-    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
-
-def on_connect(client, userdata, flags, rc, properties=None):
-    if rc == 0:
-        logger.info(f"[OK] Connected. Subscribing: {TOPIC}")
-        client.subscribe(TOPIC, qos=0)
-    else:
-        logger.error(f"[ERR] Connect failed rc={rc}", file=sys.stderr)
-
-def on_message(client, userdata, msg):
-    global dirty
-    try:
-        payload = msg.payload.decode("utf-8", errors="replace")
-        data = json.loads(payload)
-    except Exception:
-        return  # JSON 아니면 무시
-
-    booth_id = data.get("booth_id")
-    if not isinstance(booth_id, str) or not booth_id.strip():
-        return
-    booth_id = booth_id.strip()
-
-    ts = extract_timestamp(data)
-
-    # 값이 바뀐 경우에만 dirty 처리 (파일 업데이트 대상)
-    prev = last_seen.get(booth_id)
-    if prev != ts:
-        last_seen[booth_id] = ts
-        dirty = True
-        # 새 booth가 등장했거나 timestamp 갱신된 경우 로그
-        if prev is None:
-            logger.info(f"[NEW] {booth_id}  last_seen={ts}")
+    
+    def _atomic_write_txt(self, mapping: Dict[str, str]) -> None:
+        """원자적 파일 쓰기"""
+        tmp_path = self.out_path + ".tmp"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                for booth_id in sorted(mapping.keys()):
+                    f.write(f"{booth_id}\t{mapping[booth_id]}\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, self.out_path)
+        except Exception as e:
+            logger.error(f"[{self.broker_host}] Error writing file: {e}")
+    
+    def _extract_timestamp(self, data: dict) -> str:
+        """메시지에서 timestamp 추출"""
+        ts = data.get("timestamp")
+        if isinstance(ts, str) and ts.strip():
+            return ts.strip()
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+    
+    def _on_connect(self, client, userdata, flags, rc, properties=None):
+        """MQTT 연결 콜백"""
+        if rc == 0:
+            logger.info(f"[{self.broker_host}] Connected. Subscribing: {self.topic}")
+            client.subscribe(self.topic, qos=0)
         else:
-            pass
-            #print(f"[UPD] {booth_id}  last_seen={ts}")
+            logger.error(f"[{self.broker_host}] Connect failed rc={rc}")
+    
+    def _on_message(self, client, userdata, msg):
+        """MQTT 메시지 수신 콜백"""
+        try:
+            payload = msg.payload.decode("utf-8", errors="replace")
+            data = json.loads(payload)
+        except Exception:
+            return
+        
+        booth_id = data.get("booth_id")
+        if not isinstance(booth_id, str) or not booth_id.strip():
+            return
+        booth_id = booth_id.strip()
+        
+        ts = self._extract_timestamp(data)
+        
+        with self.lock:
+            prev = self.last_seen.get(booth_id)
+            if prev != ts:
+                self.last_seen[booth_id] = ts
+                self.dirty = True
+                if prev is None:
+                    logger.info(f"[{self.broker_host}] [NEW] {booth_id}  last_seen={ts}")
+    
+    def _maybe_flush(self):
+        """필요시 파일에 flush"""
+        with self.lock:
+            if not self.dirty:
+                return
+            
+            now_mono = time.monotonic()
+            if (now_mono - self.last_flush_mono) < FLUSH_EVERY_SEC:
+                return
+            
+            self._atomic_write_txt(self.last_seen)
+            self.last_flush_mono = now_mono
+            self.dirty = False
+    
+    def _run(self):
+        """스레드 메인 루프"""
+        logger.info(f"[{self.broker_host}] Starting subscriber thread")
+        logger.info(f"[{self.broker_host}] Broker: {self.broker_host}:{self.broker_port}")
+        logger.info(f"[{self.broker_host}] Topic : {self.topic}")
+        logger.info(f"[{self.broker_host}] Out   : {self.out_path} (loaded {len(self.last_seen)} booths)")
+        
+        try:
+            self.client.reconnect_delay_set(min_delay=1, max_delay=30)
+            self.client.connect(self.broker_host, self.broker_port, keepalive=60)
+            self.client.loop_start()
+            
+            while self.running:
+                self._maybe_flush()
+                time.sleep(0.05)
+                
+        except Exception as e:
+            logger.error(f"[{self.broker_host}] Error in subscriber thread: {e}")
+        finally:
+            logger.info(f"[{self.broker_host}] Stopping subscriber thread")
+            # 종료 직전 flush
+            with self.lock:
+                self._atomic_write_txt(self.last_seen)
+            self.client.loop_stop()
+            self.client.disconnect()
+    
+    def start(self):
+        """구독 시작"""
+        if self.running:
+            return
+        self.running = True
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+    
+    def stop(self):
+        """구독 종료"""
+        if not self.running:
+            return
+        self.running = False
+        if self.thread:
+            self.thread.join(timeout=5)
 
-def maybe_flush():
-    global dirty, last_flush_mono
-    if not dirty:
-        return
-    now_mono = time.monotonic()
-    if (now_mono - last_flush_mono) < FLUSH_EVERY_SEC:
-        return
-
-    atomic_write_txt(OUT_PATH, last_seen)
-    last_flush_mono = now_mono
-    dirty = False
-    # print(f"[SAVE] wrote {len(last_seen)} booths -> {OUT_PATH}")
 
 def main():
-    global last_seen, last_flush_mono
-
-    last_seen = load_existing(OUT_PATH)
-    logger.info(f"Broker: {BROKER_HOST}:{BROKER_PORT}")
-    logger.info(f"Topic : {TOPIC}")
-    logger.info(f"Out   : {OUT_PATH} (loaded {len(last_seen)} booths)")
-    logger.info(f"Flush : every ~{FLUSH_EVERY_SEC}s when changed")
-
-    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
-    client.on_connect = on_connect
-    client.on_message = on_message
-
-    client.reconnect_delay_set(min_delay=1, max_delay=30)
-    client.connect(BROKER_HOST, BROKER_PORT, keepalive=60)
-
-    # 네트워크 루프는 백그라운드로 돌리고, 메인에서 주기적으로 flush
-    client.loop_start()
+    logger.info("=" * 60)
+    logger.info("Starting Multi-Broker MQTT Subscriber")
+    logger.info(f"Number of brokers: {len(BROKER_HOSTS)}")
+    logger.info("=" * 60)
+    
+    # 각 브로커마다 subscriber 생성
+    subscribers = []
+    for broker_host in BROKER_HOSTS:
+        subscriber = BrokerSubscriber(broker_host, BROKER_PORT, TOPIC)
+        subscribers.append(subscriber)
+        subscriber.start()
+    
+    logger.info(f"All {len(subscribers)} subscribers started")
+    
     try:
+        # 메인 스레드는 계속 대기
         while True:
-            maybe_flush()
-            time.sleep(0.05)
+            time.sleep(1)
     except KeyboardInterrupt:
-        logger.error("\n[EXIT] flushing...")
-        # 종료 직전 한 번 더 저장
-        atomic_write_txt(OUT_PATH, last_seen)
-    finally:
-        client.loop_stop()
-        client.disconnect()
+        logger.info("\n[EXIT] Stopping all subscribers...")
+        for subscriber in subscribers:
+            subscriber.stop()
+        logger.info("All subscribers stopped")
+
 
 if __name__ == "__main__":
     main()
